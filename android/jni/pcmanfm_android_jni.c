@@ -2,11 +2,12 @@
  * pcmanfm_android_jni.c
  *
  * Native C core & JNI bridge for PCManFM Android (backed by headless libfm 1.4.x + GLib/GIO).
- * Includes v1 observability upfront:
- *   - stdout/stderr pipe -> Android logcat + pcmanfm-last.log (rotated to pcmanfm-prev.log)
- *   - ucontext_t ARM64 crash handler (PC/LR/dladdr/Insn -> pcmanfm-crash.log)
- *   - Full libfm directory listing, file ops (copy/move/delete/rename/mkdir),
- *     search, properties, bookmarks, and pcmanfm.conf persistence.
+ * Full PCManFM 1.4.0 feature set:
+ *   - v1 observability: stdout/stderr pipe -> logcat + pcmanfm-last.log (rotated to pcmanfm-prev.log)
+ *     and ARM64 ucontext_t crash handler (PC/LR/dladdr/Insn -> pcmanfm-crash.log)
+ *   - libfm directory listing, file ops (copy/move/delete/rename/mkdir/symlink/chmod),
+ *     XDG Trash (trash/list/restore/empty), recursive search, properties,
+ *     bookmarks (list/add/remove/rename), and full pcmanfm.conf persistence.
  */
 
 #define _GNU_SOURCE
@@ -48,6 +49,8 @@ static char g_crash_log_path[1280] = {0};
 static char g_last_log_path[1280] = {0};
 static char g_prev_log_path[1280] = {0};
 static char g_config_path[1280] = {0};
+static char g_trash_files_dir[1280] = {0};
+static char g_trash_info_dir[1280] = {0};
 static int g_log_fd = -1;
 static int g_stdio_pipe[2] = {-1, -1};
 static FmBookmarks *g_bookmarks = NULL;
@@ -65,7 +68,6 @@ static void *stdio_redirect_thread(void *arg) {
         if (g_log_fd >= 0) {
             (void)write(g_log_fd, buf, (size_t)n);
         }
-        /* Split into lines for logcat */
         char *p = buf;
         while (*p) {
             char *nl = strchr(p, '\n');
@@ -85,7 +87,6 @@ static void setup_stdio_logging(const char *log_dir) {
     snprintf(g_prev_log_path, sizeof(g_prev_log_path), "%s/pcmanfm-prev.log", log_dir);
     snprintf(g_crash_log_path, sizeof(g_crash_log_path), "%s/pcmanfm-crash.log", log_dir);
 
-    /* Rotate previous run log before opening new one */
     struct stat st;
     if (stat(g_last_log_path, &st) == 0 && st.st_size > 0) {
         unlink(g_prev_log_path);
@@ -204,7 +205,6 @@ static void format_permissions(mode_t mode, char out[11]) {
     out[10] = '\0';
 }
 
-/* Sanitize tab/newline in filenames for TSV serialization */
 static void append_sanitized(GString *gs, const char *s) {
     if (!s) return;
     for (const char *p = s; *p; p++) {
@@ -220,7 +220,8 @@ static char *format_entry_row(const char *name, const char *full_path,
                               gboolean is_dir, goffset size, gint64 mtime,
                               const char *mime_type, const char *mime_desc,
                               gboolean is_hidden, gboolean is_symlink,
-                              const char *link_target, const char *perm) {
+                              const char *link_target, const char *perm,
+                              unsigned int mode_octal) {
     GString *gs = g_string_sized_new(256);
     append_sanitized(gs, name);
     g_string_append_c(gs, '\t');
@@ -243,6 +244,8 @@ static char *format_entry_row(const char *name, const char *full_path,
     append_sanitized(gs, link_target ? link_target : "");
     g_string_append_c(gs, '\t');
     append_sanitized(gs, perm ? perm : "----------");
+    g_string_append_c(gs, '\t');
+    g_string_append_printf(gs, "%u", mode_octal & 07777);
     return g_string_free(gs, FALSE);
 }
 
@@ -287,18 +290,23 @@ Java_org_lxde_pcmanfm_NativeCore_nativeInit(
         setup_stdio_logging(g_ext_files_dir);
         install_crash_handlers();
 
-        /* Configure XDG paths inside Android app storage so libfm never touches /root */
-        char xdg_config[1152], xdg_cache[1152], xdg_data[1152], pcmanfm_cfg_dir[1200];
+        char xdg_config[1152], xdg_cache[1152], xdg_data[1152], pcmanfm_cfg_dir[1200], templates_dir[1152];
         snprintf(xdg_config, sizeof(xdg_config), "%s/config", g_files_dir);
         snprintf(xdg_cache, sizeof(xdg_cache), "%s/xdg_cache", g_cache_dir);
         snprintf(xdg_data, sizeof(xdg_data), "%s/data", g_files_dir);
         snprintf(pcmanfm_cfg_dir, sizeof(pcmanfm_cfg_dir), "%s/pcmanfm/default", xdg_config);
         snprintf(g_config_path, sizeof(g_config_path), "%s/pcmanfm.conf", pcmanfm_cfg_dir);
+        snprintf(templates_dir, sizeof(templates_dir), "%s/Templates", g_files_dir);
+        snprintf(g_trash_files_dir, sizeof(g_trash_files_dir), "%s/Trash/files", xdg_data);
+        snprintf(g_trash_info_dir, sizeof(g_trash_info_dir), "%s/Trash/info", xdg_data);
 
         g_mkdir_with_parents(xdg_config, 0755);
         g_mkdir_with_parents(xdg_cache, 0755);
         g_mkdir_with_parents(xdg_data, 0755);
         g_mkdir_with_parents(pcmanfm_cfg_dir, 0755);
+        g_mkdir_with_parents(templates_dir, 0755);
+        g_mkdir_with_parents(g_trash_files_dir, 0755);
+        g_mkdir_with_parents(g_trash_info_dir, 0755);
 
         setenv("HOME", g_files_dir, 1);
         setenv("XDG_CONFIG_HOME", xdg_config, 1);
@@ -311,7 +319,7 @@ Java_org_lxde_pcmanfm_NativeCore_nativeInit(
         printf("GLib version: %u.%u.%u\n", glib_major_version, glib_minor_version, glib_micro_version);
         printf("HOME=%s\n", g_files_dir);
         printf("XDG_CONFIG_HOME=%s\n", xdg_config);
-        printf("Log dir=%s\n", g_ext_files_dir);
+        printf("Trash=%s/Trash\n", xdg_data);
 
         if (!fm_init(NULL)) {
             ALOGE("fm_init(NULL) failed!");
@@ -373,18 +381,18 @@ Java_org_lxde_pcmanfm_NativeCore_nativeListDir(
                                         (is_dir ? "inode/directory" : "application/octet-stream");
                 const char *mime_desc = mt ? fm_mime_type_get_desc(mt) : "";
 
+                mode_t mode = fm_file_info_get_mode(fi);
                 char perm[11] = "----------";
-                format_permissions(fm_file_info_get_mode(fi), perm);
+                format_permissions(mode, perm);
 
                 char *row = format_entry_row(
                     name, full_path, is_dir, size, mtime,
-                    mime_type, mime_desc, hidden, is_symlink, target, perm);
+                    mime_type, mime_desc, hidden, is_symlink, target, perm, (unsigned int)mode);
                 g_ptr_array_add(rows, row);
                 g_free(full_path);
             }
         }
     } else {
-        ALOGW("FmDirListJob failed for %s; falling back to POSIX opendir()", dir_path);
         DIR *d = opendir(dir_path);
         if (d) {
             struct dirent *de;
@@ -398,6 +406,7 @@ Java_org_lxde_pcmanfm_NativeCore_nativeListDir(
                 gboolean is_symlink = FALSE;
                 char link_buf[512] = {0};
                 if (lstat(full_path, &st) == 0) {
+                    mode_t lmode = st.st_mode;
                     if (S_ISLNK(st.st_mode)) {
                         is_symlink = TRUE;
                         ssize_t r = readlink(full_path, link_buf, sizeof(link_buf) - 1);
@@ -406,14 +415,14 @@ Java_org_lxde_pcmanfm_NativeCore_nativeListDir(
                     }
                     gboolean is_dir = S_ISDIR(st.st_mode);
                     char perm[11];
-                    format_permissions(st.st_mode, perm);
+                    format_permissions(lmode, perm);
                     FmMimeType *mt = is_dir ? NULL : fm_mime_type_from_file_name(de->d_name);
                     const char *mime_type = is_dir ? "inode/directory" :
                                             (mt ? fm_mime_type_get_type(mt) : "application/octet-stream");
                     const char *mime_desc = mt ? fm_mime_type_get_desc(mt) : "";
                     char *row = format_entry_row(
                         de->d_name, full_path, is_dir, (goffset)st.st_size, (gint64)st.st_mtime,
-                        mime_type, mime_desc, hidden, is_symlink, link_buf, perm);
+                        mime_type, mime_desc, hidden, is_symlink, link_buf, perm, (unsigned int)lmode);
                     g_ptr_array_add(rows, row);
                     if (mt) fm_mime_type_unref(mt);
                 }
@@ -433,7 +442,7 @@ Java_org_lxde_pcmanfm_NativeCore_nativeListDir(
 }
 
 /* ============================================================================
- * 5. JNI: File Operations (libfm FmFileOpsJob with Progress + Conflict Handling)
+ * 5. JNI: File Operations (libfm FmFileOpsJob + Symlink + Chmod)
  * ============================================================================ */
 
 typedef struct {
@@ -476,7 +485,6 @@ static FmFileOpOption on_file_ops_ask_rename(
     if (ctx && ctx->overwrite) {
         return FM_FILE_OP_OVERWRITE;
     }
-    /* Auto-generate unique "name (copy N)" name instead of blocking */
     const char *base = dest ? fm_file_info_get_name(dest) : "file";
     FmPath *dest_path = dest ? fm_file_info_get_path(dest) : NULL;
     FmPath *parent = dest_path ? fm_path_get_parent(dest_path) : NULL;
@@ -585,7 +593,7 @@ static jstring run_file_ops_job(
     if (!ok) {
         return (*env)->NewStringUTF(env, "File operation failed");
     }
-    return NULL; /* NULL means success */
+    return NULL;
 }
 
 JNIEXPORT jstring JNICALL
@@ -685,8 +693,282 @@ Java_org_lxde_pcmanfm_NativeCore_nativeCreateEmptyFile(
     return err;
 }
 
+JNIEXPORT jstring JNICALL
+Java_org_lxde_pcmanfm_NativeCore_nativeCreateSymlink(
+    JNIEnv *env, jclass clazz, jstring jTargetPath, jstring jLinkPath)
+{
+    (void)clazz;
+    const char *target = (*env)->GetStringUTFChars(env, jTargetPath, NULL);
+    const char *linkp  = (*env)->GetStringUTFChars(env, jLinkPath, NULL);
+    jstring err = NULL;
+    if (symlink(target, linkp) != 0) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "Create symlink failed: %s", strerror(errno));
+        err = (*env)->NewStringUTF(env, buf);
+    }
+    (*env)->ReleaseStringUTFChars(env, jTargetPath, target);
+    (*env)->ReleaseStringUTFChars(env, jLinkPath, linkp);
+    return err;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_lxde_pcmanfm_NativeCore_nativeChmod(
+    JNIEnv *env, jclass clazz, jstring jPath, jint mode)
+{
+    (void)clazz;
+    const char *path = (*env)->GetStringUTFChars(env, jPath, NULL);
+    jstring err = NULL;
+    if (chmod(path, (mode_t)(mode & 07777)) != 0) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "chmod failed: %s", strerror(errno));
+        err = (*env)->NewStringUTF(env, buf);
+    }
+    (*env)->ReleaseStringUTFChars(env, jPath, path);
+    return err;
+}
+
 /* ============================================================================
- * 6. JNI: Properties & Recursive Search
+ * 6. JNI: XDG Trash / Recycle Bin (Move to Trash, List, Restore, Empty)
+ * ============================================================================ */
+
+static gboolean move_file_cross_fs(const char *src_path, const char *dest_path) {
+    if (rename(src_path, dest_path) == 0) return TRUE;
+
+    /* Fallback via libfm FmFileOpsJob MOVE into parent dir + rename if needed */
+    char *dest_dir = g_path_get_dirname(dest_path);
+    char *src_base = g_path_get_basename(src_path);
+    char *dest_base = g_path_get_basename(dest_path);
+
+    FmPathList *list = fm_path_list_new();
+    FmPath *sp = fm_path_new_for_path(src_path);
+    fm_path_list_push_tail(list, sp);
+    fm_path_unref(sp);
+
+    FmFileOpsJob *job = fm_file_ops_job_new(FM_FILE_OP_MOVE, list);
+    fm_path_list_unref(list);
+    FmPath *dp = fm_path_new_for_path(dest_dir);
+    fm_file_ops_job_set_dest(job, dp);
+    fm_path_unref(dp);
+
+    FileOpsCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.overwrite = TRUE;
+    g_signal_connect(job, "ask-rename", G_CALLBACK(on_file_ops_ask_rename), &ctx);
+    g_signal_connect(job, "error", G_CALLBACK(on_file_ops_error), &ctx);
+
+    gboolean ok = fm_job_run_sync(FM_JOB(job));
+    g_object_unref(job);
+
+    if (ok && strcmp(src_base, dest_base) != 0) {
+        char *moved = g_build_filename(dest_dir, src_base, NULL);
+        rename(moved, dest_path);
+        g_free(moved);
+    }
+    g_free(dest_dir);
+    g_free(src_base);
+    g_free(dest_base);
+    return ok && !ctx.last_error[0];
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_lxde_pcmanfm_NativeCore_nativeTrashFiles(
+    JNIEnv *env, jclass clazz, jobjectArray jSrcPaths)
+{
+    (void)clazz;
+    jsize count = (*env)->GetArrayLength(env, jSrcPaths);
+    if (count <= 0) return (*env)->NewStringUTF(env, "No files selected");
+
+    g_mkdir_with_parents(g_trash_files_dir, 0755);
+    g_mkdir_with_parents(g_trash_info_dir, 0755);
+
+    int failed = 0;
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char date_str[32];
+    strftime(date_str, sizeof(date_str), "%Y-%m-%dT%H:%M:%S", &tm_now);
+
+    for (jsize i = 0; i < count; i++) {
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, jSrcPaths, i);
+        if (!js) continue;
+        const char *src = (*env)->GetStringUTFChars(env, js, NULL);
+        if (src) {
+            char *base = g_path_get_basename(src);
+            char *trash_name = g_strdup(base);
+            char *dest_file = g_build_filename(g_trash_files_dir, trash_name, NULL);
+            int suffix = 1;
+            while (g_file_test(dest_file, G_FILE_TEST_EXISTS)) {
+                g_free(trash_name);
+                g_free(dest_file);
+                trash_name = g_strdup_printf("%s.%d", base, suffix++);
+                dest_file = g_build_filename(g_trash_files_dir, trash_name, NULL);
+            }
+
+            if (move_file_cross_fs(src, dest_file)) {
+                char *info_file = g_strdup_printf("%s/%s.trashinfo", g_trash_info_dir, trash_name);
+                char *info_content = g_strdup_printf(
+                    "[Trash Info]\nPath=%s\nDeletionDate=%s\n", src, date_str);
+                g_file_set_contents(info_file, info_content, -1, NULL);
+                g_free(info_file);
+                g_free(info_content);
+            } else {
+                failed++;
+            }
+
+            g_free(base);
+            g_free(trash_name);
+            g_free(dest_file);
+            (*env)->ReleaseStringUTFChars(env, js, src);
+        }
+        (*env)->DeleteLocalRef(env, js);
+    }
+
+    if (failed > 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Failed to trash %d item(s)", failed);
+        return (*env)->NewStringUTF(env, buf);
+    }
+    return NULL;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_org_lxde_pcmanfm_NativeCore_nativeListTrash(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    GPtrArray *rows = g_ptr_array_new_with_free_func(g_free);
+    DIR *d = opendir(g_trash_files_dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char *full = g_build_filename(g_trash_files_dir, de->d_name, NULL);
+            char *info = g_strdup_printf("%s/%s.trashinfo", g_trash_info_dir, de->d_name);
+
+            char *orig_path = NULL;
+            char *del_date = NULL;
+            GKeyFile *kf = g_key_file_new();
+            if (g_key_file_load_from_file(kf, info, G_KEY_FILE_NONE, NULL)) {
+                orig_path = g_key_file_get_string(kf, "Trash Info", "Path", NULL);
+                del_date = g_key_file_get_string(kf, "Trash Info", "DeletionDate", NULL);
+            }
+            g_key_file_free(kf);
+
+            struct stat st;
+            gboolean is_dir = FALSE;
+            goffset size = 0;
+            if (lstat(full, &st) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                size = (goffset)st.st_size;
+            }
+
+            /* Format: trashName \t origPath \t delDate \t isDir \t size */
+            char *row = g_strdup_printf("%s\t%s\t%s\t%d\t%lld",
+                                        de->d_name,
+                                        orig_path ? orig_path : "",
+                                        del_date ? del_date : "",
+                                        is_dir ? 1 : 0,
+                                        (long long)size);
+            g_ptr_array_add(rows, row);
+            g_free(orig_path);
+            g_free(del_date);
+            g_free(info);
+            g_free(full);
+        }
+        closedir(d);
+    }
+    jobjectArray out = ptr_array_to_jstring_array(env, rows);
+    g_ptr_array_free(rows, TRUE);
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_lxde_pcmanfm_NativeCore_nativeRestoreTrash(
+    JNIEnv *env, jclass clazz, jobjectArray jTrashNames)
+{
+    (void)clazz;
+    jsize count = (*env)->GetArrayLength(env, jTrashNames);
+    int failed = 0;
+    for (jsize i = 0; i < count; i++) {
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, jTrashNames, i);
+        if (!js) continue;
+        const char *tname = (*env)->GetStringUTFChars(env, js, NULL);
+        if (tname) {
+            char *src_file = g_build_filename(g_trash_files_dir, tname, NULL);
+            char *info_file = g_strdup_printf("%s/%s.trashinfo", g_trash_info_dir, tname);
+            GKeyFile *kf = g_key_file_new();
+            char *orig_path = NULL;
+            if (g_key_file_load_from_file(kf, info_file, G_KEY_FILE_NONE, NULL)) {
+                orig_path = g_key_file_get_string(kf, "Trash Info", "Path", NULL);
+            }
+            g_key_file_free(kf);
+
+            if (orig_path && orig_path[0]) {
+                char *parent = g_path_get_dirname(orig_path);
+                g_mkdir_with_parents(parent, 0755);
+                g_free(parent);
+                if (move_file_cross_fs(src_file, orig_path)) {
+                    unlink(info_file);
+                } else {
+                    failed++;
+                }
+            } else {
+                failed++;
+            }
+            g_free(orig_path);
+            g_free(info_file);
+            g_free(src_file);
+            (*env)->ReleaseStringUTFChars(env, js, tname);
+        }
+        (*env)->DeleteLocalRef(env, js);
+    }
+    if (failed > 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Failed to restore %d item(s)", failed);
+        return (*env)->NewStringUTF(env, buf);
+    }
+    return NULL;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_lxde_pcmanfm_NativeCore_nativeEmptyTrash(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    FmPathList *del_list = fm_path_list_new();
+    DIR *d = opendir(g_trash_files_dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char *full = g_build_filename(g_trash_files_dir, de->d_name, NULL);
+            FmPath *fp = fm_path_new_for_path(full);
+            fm_path_list_push_tail(del_list, fp);
+            fm_path_unref(fp);
+            g_free(full);
+        }
+        closedir(d);
+    }
+    if (!fm_path_list_is_empty(del_list)) {
+        FmFileOpsJob *job = fm_file_ops_job_new(FM_FILE_OP_DELETE, del_list);
+        fm_job_run_sync(FM_JOB(job));
+        g_object_unref(job);
+    }
+    fm_path_list_unref(del_list);
+
+    /* Remove all .trashinfo files */
+    DIR *di = opendir(g_trash_info_dir);
+    if (di) {
+        struct dirent *de;
+        while ((de = readdir(di)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char *full = g_build_filename(g_trash_info_dir, de->d_name, NULL);
+            unlink(full);
+            g_free(full);
+        }
+        closedir(di);
+    }
+    return NULL;
+}
+
+/* ============================================================================
+ * 7. JNI: Properties & Recursive Search
  * ============================================================================ */
 
 JNIEXPORT jstring JNICALL
@@ -786,7 +1068,7 @@ static void search_recursive(const char *dir, const char *needle_lower,
                 const char *mime_desc = mt ? fm_mime_type_get_desc(mt) : "";
                 char *row = format_entry_row(
                     de->d_name, full, is_dir, (goffset)st.st_size, (gint64)st.st_mtime,
-                    mime_type, mime_desc, hidden, is_symlink, "", perm);
+                    mime_type, mime_desc, hidden, is_symlink, "", perm, (unsigned int)st.st_mode);
                 g_ptr_array_add(rows, row);
                 if (mt) fm_mime_type_unref(mt);
             }
@@ -827,7 +1109,7 @@ Java_org_lxde_pcmanfm_NativeCore_nativeSearchFiles(
 }
 
 /* ============================================================================
- * 7. JNI: Bookmarks (libfm FmBookmarks) & Config (pcmanfm.conf)
+ * 8. JNI: Bookmarks (libfm FmBookmarks) & Extended Config (pcmanfm.conf)
  * ============================================================================ */
 
 JNIEXPORT jobjectArray JNICALL
@@ -891,6 +1173,31 @@ Java_org_lxde_pcmanfm_NativeCore_nativeRemoveBookmark(
     if (path) (*env)->ReleaseStringUTFChars(env, jPath, path);
 }
 
+JNIEXPORT void JNICALL
+Java_org_lxde_pcmanfm_NativeCore_nativeRenameBookmark(
+    JNIEnv *env, jclass clazz, jstring jPath, jstring jNewLabel)
+{
+    (void)clazz;
+    if (!g_bookmarks) return;
+    const char *path  = (*env)->GetStringUTFChars(env, jPath, NULL);
+    const char *label = (*env)->GetStringUTFChars(env, jNewLabel, NULL);
+    if (path && path[0] && label && label[0]) {
+        FmPath *target = fm_path_new_for_path(path);
+        GList *items = fm_bookmarks_get_all(g_bookmarks);
+        for (GList *l = items; l; l = l->next) {
+            FmBookmarkItem *it = (FmBookmarkItem *)l->data;
+            if (it && it->path && fm_path_equal(it->path, target)) {
+                fm_bookmarks_rename(g_bookmarks, it, label);
+                break;
+            }
+        }
+        g_list_free_full(items, (GDestroyNotify)fm_bookmark_item_unref);
+        fm_path_unref(target);
+    }
+    if (path)  (*env)->ReleaseStringUTFChars(env, jPath, path);
+    if (label) (*env)->ReleaseStringUTFChars(env, jNewLabel, label);
+}
+
 JNIEXPORT jstring JNICALL
 Java_org_lxde_pcmanfm_NativeCore_nativeLoadConfig(JNIEnv *env, jclass clazz) {
     (void)clazz;
@@ -898,6 +1205,15 @@ Java_org_lxde_pcmanfm_NativeCore_nativeLoadConfig(JNIEnv *env, jclass clazz) {
     gboolean show_hidden = FALSE;
     int sort_mode = 0;
     gboolean sort_asc = TRUE;
+    gboolean mingle_dirs = FALSE;
+    gboolean sort_ignore_case = TRUE;
+    int view_mode = 0;
+    gboolean dual_pane = FALSE;
+    gboolean use_trash = TRUE;
+    gboolean confirm_delete = TRUE;
+    gboolean show_thumbnails = TRUE;
+    int zoom_level = 1;
+    char *home_path = NULL;
     char *last_path = NULL;
 
     if (g_config_path[0] && g_key_file_load_from_file(kf, g_config_path, G_KEY_FILE_NONE, NULL)) {
@@ -907,15 +1223,42 @@ Java_org_lxde_pcmanfm_NativeCore_nativeLoadConfig(JNIEnv *env, jclass clazz) {
             sort_mode = g_key_file_get_integer(kf, "ui", "sort_by", NULL);
         if (g_key_file_has_key(kf, "ui", "sort_asc", NULL))
             sort_asc = g_key_file_get_boolean(kf, "ui", "sort_asc", NULL);
+        if (g_key_file_has_key(kf, "ui", "mingle_dirs", NULL))
+            mingle_dirs = g_key_file_get_boolean(kf, "ui", "mingle_dirs", NULL);
+        if (g_key_file_has_key(kf, "ui", "sort_ignore_case", NULL))
+            sort_ignore_case = g_key_file_get_boolean(kf, "ui", "sort_ignore_case", NULL);
+        if (g_key_file_has_key(kf, "ui", "view_mode", NULL))
+            view_mode = g_key_file_get_integer(kf, "ui", "view_mode", NULL);
+        if (g_key_file_has_key(kf, "ui", "dual_pane", NULL))
+            dual_pane = g_key_file_get_boolean(kf, "ui", "dual_pane", NULL);
+        if (g_key_file_has_key(kf, "config", "use_trash", NULL))
+            use_trash = g_key_file_get_boolean(kf, "config", "use_trash", NULL);
+        if (g_key_file_has_key(kf, "config", "confirm_delete", NULL))
+            confirm_delete = g_key_file_get_boolean(kf, "config", "confirm_delete", NULL);
+        if (g_key_file_has_key(kf, "ui", "show_thumbnails", NULL))
+            show_thumbnails = g_key_file_get_boolean(kf, "ui", "show_thumbnails", NULL);
+        if (g_key_file_has_key(kf, "ui", "zoom_level", NULL))
+            zoom_level = g_key_file_get_integer(kf, "ui", "zoom_level", NULL);
+        home_path = g_key_file_get_string(kf, "config", "home_path", NULL);
         last_path = g_key_file_get_string(kf, "ui", "last_path", NULL);
     }
     g_key_file_free(kf);
 
-    char *out = g_strdup_printf("%d\t%d\t%d\t%s",
+    char *out = g_strdup_printf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s",
                                 show_hidden ? 1 : 0,
                                 sort_mode,
                                 sort_asc ? 1 : 0,
+                                mingle_dirs ? 1 : 0,
+                                sort_ignore_case ? 1 : 0,
+                                view_mode,
+                                dual_pane ? 1 : 0,
+                                use_trash ? 1 : 0,
+                                confirm_delete ? 1 : 0,
+                                show_thumbnails ? 1 : 0,
+                                zoom_level,
+                                home_path ? home_path : "",
                                 last_path ? last_path : "");
+    g_free(home_path);
     g_free(last_path);
     jstring res = (*env)->NewStringUTF(env, out);
     g_free(out);
@@ -924,11 +1267,16 @@ Java_org_lxde_pcmanfm_NativeCore_nativeLoadConfig(JNIEnv *env, jclass clazz) {
 
 JNIEXPORT void JNICALL
 Java_org_lxde_pcmanfm_NativeCore_nativeSaveConfig(
-    JNIEnv *env, jclass clazz, jboolean showHidden, jint sortMode,
-    jboolean sortAsc, jstring jLastPath)
+    JNIEnv *env, jclass clazz,
+    jboolean showHidden, jint sortMode, jboolean sortAsc,
+    jboolean mingleDirs, jboolean sortIgnoreCase, jint viewMode,
+    jboolean dualPane, jboolean useTrash, jboolean confirmDelete,
+    jboolean showThumbnails, jint zoomLevel,
+    jstring jHomePath, jstring jLastPath)
 {
     (void)clazz;
     if (!g_config_path[0]) return;
+    const char *home_path = jHomePath ? (*env)->GetStringUTFChars(env, jHomePath, NULL) : NULL;
     const char *last_path = jLastPath ? (*env)->GetStringUTFChars(env, jLastPath, NULL) : NULL;
 
     GKeyFile *kf = g_key_file_new();
@@ -936,9 +1284,16 @@ Java_org_lxde_pcmanfm_NativeCore_nativeSaveConfig(
     g_key_file_set_boolean(kf, "ui", "show_hidden", showHidden ? TRUE : FALSE);
     g_key_file_set_integer(kf, "ui", "sort_by", (int)sortMode);
     g_key_file_set_boolean(kf, "ui", "sort_asc", sortAsc ? TRUE : FALSE);
-    if (last_path) {
-        g_key_file_set_string(kf, "ui", "last_path", last_path);
-    }
+    g_key_file_set_boolean(kf, "ui", "mingle_dirs", mingleDirs ? TRUE : FALSE);
+    g_key_file_set_boolean(kf, "ui", "sort_ignore_case", sortIgnoreCase ? TRUE : FALSE);
+    g_key_file_set_integer(kf, "ui", "view_mode", (int)viewMode);
+    g_key_file_set_boolean(kf, "ui", "dual_pane", dualPane ? TRUE : FALSE);
+    g_key_file_set_boolean(kf, "config", "use_trash", useTrash ? TRUE : FALSE);
+    g_key_file_set_boolean(kf, "config", "confirm_delete", confirmDelete ? TRUE : FALSE);
+    g_key_file_set_boolean(kf, "ui", "show_thumbnails", showThumbnails ? TRUE : FALSE);
+    g_key_file_set_integer(kf, "ui", "zoom_level", (int)zoomLevel);
+    if (home_path) g_key_file_set_string(kf, "config", "home_path", home_path);
+    if (last_path) g_key_file_set_string(kf, "ui", "last_path", last_path);
 
     gsize len = 0;
     char *data = g_key_file_to_data(kf, &len, NULL);
@@ -948,7 +1303,11 @@ Java_org_lxde_pcmanfm_NativeCore_nativeSaveConfig(
     }
     g_key_file_free(kf);
     if (fm_config) {
+        fm_config->use_trash = useTrash ? TRUE : FALSE;
+        fm_config->confirm_del = confirmDelete ? TRUE : FALSE;
+        fm_config->show_thumbnail = showThumbnails ? TRUE : FALSE;
         fm_config_save(fm_config, NULL);
     }
+    if (home_path) (*env)->ReleaseStringUTFChars(env, jHomePath, home_path);
     if (last_path) (*env)->ReleaseStringUTFChars(env, jLastPath, last_path);
 }
