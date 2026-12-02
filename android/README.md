@@ -1,6 +1,6 @@
-# PCManFM for Android (Experimental / Alpha)
+# PCManFM for Android (Beta)
 
-An experimental, alpha-stage Android 16/17 (`arm64-v8a`, 16KB page-aligned) port of [LXDE PCManFM](https://github.com/lxde/pcmanfm) backed by cross-compiled headless `libfm` 1.4.x + GLib/GIO and a native Android touch UI.
+An Android 16/17 (`arm64-v8a`, 16KB page-aligned) port of [LXDE PCManFM](https://github.com/lxde/pcmanfm) backed by cross-compiled headless `libfm` 1.4.x + GLib/GIO and a native Android touch UI.
 
 ## Architecture
 

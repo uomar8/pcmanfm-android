@@ -67,7 +67,6 @@ jobs:
           else
             gh release create "$TAG" dist/android/pcmanfm-android-arm64.apk \
               --target main \
-              --prerelease \
-              --title "PCManFM Android $TAG (Experimental Alpha)" \
+              --title "PCManFM Android $TAG (Beta)" \
               --generate-notes
           fi

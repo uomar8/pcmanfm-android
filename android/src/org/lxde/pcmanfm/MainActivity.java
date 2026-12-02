@@ -1666,7 +1666,7 @@ public class MainActivity extends Activity {
                 .setTitle("About PCManFM Android")
                 .setMessage(
                         mEngineVersion + "\n\n" +
-                        "Experimental Android 16/17 port of LXDE PCManFM backed by cross-compiled headless libfm + GLib/GIO.\n\n" +
+                        "Android 16/17 port of LXDE PCManFM (Beta) backed by cross-compiled headless libfm + GLib/GIO.\n\n" +
                         "Features: Multi-tab & Dual-Pane browsing, Detailed/Compact/Icon/Thumbnail views, " +
                         "Live folder filter, Recursive search, XDG Trash, ZIP compress/extract, " +
                         "Symlinks, chmod permissions, Bookmarks, and built-in diagnostics."

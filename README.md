@@ -1,8 +1,8 @@
-# PCManFM for Android (Experimental / Alpha)
+# PCManFM for Android (Beta)
 
-An experimental, alpha-stage **Android 16/17 (`arm64-v8a`, 16KB page-aligned)** port of [LXDE PCManFM](https://github.com/lxde/pcmanfm) 1.4.0 backed by cross-compiled headless `libfm` 1.4.1 + GLib/GIO and a native Android touch UI.
+An **Android 16/17 (`arm64-v8a`, 16KB page-aligned)** port of [LXDE PCManFM](https://github.com/lxde/pcmanfm) 1.4.0 backed by cross-compiled headless `libfm` 1.4.1 + GLib/GIO and a native Android touch UI.
 
-> **Status**: Experimental / Alpha. Expect rough edges and report issues with the built-in `LOG` diagnostics viewer.
+> **Status**: Beta — core file management, multi-tab & dual-pane browsing, thumbnails, XDG Trash, ZIP archive ops, permissions, and bookmarks work smoothly on-device; ongoing UI polish and enhancements continue.
 
 ## Features
 - **Headless `libfm` 1.4.1 + GLib/GIO Core** (`libpcmanfm_core.so`, `arm64-v8a`, 16KB-aligned)
