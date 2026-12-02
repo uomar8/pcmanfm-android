@@ -23,3 +23,8 @@ stamp-*
 data/ui/about.glade
 *.gmo
 src/pcmanfm
+
+# Android port build artifacts
+android-libs/
+build/
+dist/
