@@ -1,16 +1,36 @@
 #!/usr/bin/env bash
-# Cross-compile headless arm64-v8a dependencies (glib-2.0 + libfm) for PCManFM Android
+# Self-contained cross-compilation of arm64-v8a dependencies (libffi, pcre2, glib-2.0, headless libfm)
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
-ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/30.0.16248370}"
+ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
+  if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
+    ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+  else
+    ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+fi
+if [[ -z "$ANDROID_NDK_HOME" || ! -d "$ANDROID_NDK_HOME" ]]; then
+  echo "Error: Android NDK not found under $ANDROID_HOME/ndk" >&2
+  exit 1
+fi
+
 API_LEVEL="${ANDROID_API_LEVEL:-36}"
 ABI="${ANDROID_ABI:-arm64-v8a}"
+TRIPLE="aarch64-linux-android"
+CPU_FAMILY="aarch64"
+CPU="armv8-a"
 
 TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-export CC="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang"
-export CXX="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang++"
+SYSROOT="$TOOLCHAIN/sysroot"
+export CC="$TOOLCHAIN/bin/${TRIPLE}${API_LEVEL}-clang"
+if [[ ! -x "$CC" ]]; then
+  # Fallback to highest available API level in NDK (e.g. API 35 on NDK r28)
+  CC="$(ls "$TOOLCHAIN/bin/${TRIPLE}"*-clang 2>/dev/null | grep -E "${TRIPLE}[0-9]+-clang$" | sort -V | tail -n 1)"
+  API_LEVEL="$(basename "$CC" | sed -E "s/^${TRIPLE}([0-9]+)-clang$/\1/")"
+fi
+export CXX="$TOOLCHAIN/bin/${TRIPLE}${API_LEVEL}-clang++"
 export AR="$TOOLCHAIN/bin/llvm-ar"
 export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
 export STRIP="$TOOLCHAIN/bin/llvm-strip"
@@ -18,30 +38,143 @@ export NM="$TOOLCHAIN/bin/llvm-nm"
 
 PREFIX="$PROJECT_DIR/android-libs/$ABI"
 SRC_DIR="$PROJECT_DIR/build/deps-src"
-mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include" "$SRC_DIR"
+BUILD_DIR="$PROJECT_DIR/build/deps-build-$ABI"
+PKG_CONFIG_DIR="$PREFIX/lib/pkgconfig"
+CROSS_FILE="$PREFIX/meson-cross.ini"
+JOBS="$(nproc 2>/dev/null || echo 4)"
 
-# Reuse prebuilt arm64-v8a glib-2.0/gio-unix-2.0/libffi/pcre2 if already built on this machine
-if [[ ! -f "$PREFIX/lib/pkgconfig/gio-unix-2.0.pc" ]]; then
-  if [[ -d "/home/antigravity/xemu/android-libs/$ABI/lib/pkgconfig" ]]; then
-    echo ">>> Staging arm64-v8a glib-2.0 / gio-unix-2.0 / libffi / pcre2 into $PREFIX"
-    cp -a "/home/antigravity/xemu/android-libs/$ABI/include/." "$PREFIX/include/"
-    cp -a "/home/antigravity/xemu/android-libs/$ABI/lib/." "$PREFIX/lib/"
-    for pc in "$PREFIX/lib/pkgconfig/"*.pc; do
-      sed -i "s|/home/antigravity/xemu/android-libs/$ABI|$PREFIX|g" "$pc"
-    done
-  else
-    echo "Error: Prebuilt glib-2.0 arm64-v8a not found in $PREFIX" >&2
-    exit 1
-  fi
+mkdir -p "$PKG_CONFIG_DIR" "$PREFIX/include" "$SRC_DIR" "$BUILD_DIR"
+
+# Fast-path: reuse local prebuilt glib-2.0 if present on dev VM
+if [[ ! -f "$PKG_CONFIG_DIR/gio-unix-2.0.pc" && -d "/home/antigravity/xemu/android-libs/$ABI/lib/pkgconfig" ]]; then
+  echo ">>> Staging prebuilt arm64-v8a glib-2.0 / libffi / pcre2 into $PREFIX"
+  cp -a "/home/antigravity/xemu/android-libs/$ABI/include/." "$PREFIX/include/"
+  cp -a "/home/antigravity/xemu/android-libs/$ABI/lib/." "$PREFIX/lib/"
+  for pc in "$PKG_CONFIG_DIR/"*.pc; do
+    sed -i "s|/home/antigravity/xemu/android-libs/$ABI|$PREFIX|g" "$pc"
+  done
 fi
 
-export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
-export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-export CFLAGS="-O2 -fPIC -I$PREFIX/include -Wno-error"
-export LDFLAGS="-L$PREFIX/lib -Wl,-z,max-page-size=16384"
+export PKG_CONFIG_LIBDIR="$PKG_CONFIG_DIR"
+export PKG_CONFIG_PATH="$PKG_CONFIG_DIR"
+COMMON_CFLAGS="-O2 -fPIC -I$PREFIX/include -Wno-error"
+COMMON_LDFLAGS="-L$PREFIX/lib -Wl,-z,max-page-size=16384"
 
-# Headless Android does not use XDG menu-cache daemon (menu://applications/);
-# provide a minimal header-only stub so libfm's fm-file-info.c compiles with zero undefined symbols.
+# Provide zlib.pc for NDK's built-in libz
+if [[ ! -f "$PKG_CONFIG_DIR/zlib.pc" ]]; then
+  cat > "$PKG_CONFIG_DIR/zlib.pc" <<EOF
+prefix=$SYSROOT/usr
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: zlib
+Description: Android NDK built-in zlib
+Version: 1.3.1
+Libs: -lz
+EOF
+fi
+
+cat > "$CROSS_FILE" <<EOF
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+ar = '$AR'
+strip = '$STRIP'
+nm = '$NM'
+pkg-config = 'pkg-config'
+cmake = '$(command -v cmake || echo cmake)'
+
+[built-in options]
+c_args = ['-fPIC', '-O2', '-I$PREFIX/include']
+cpp_args = ['-fPIC', '-O2', '-I$PREFIX/include']
+c_link_args = ['-L$PREFIX/lib', '-Wl,-z,max-page-size=16384']
+cpp_link_args = ['-L$PREFIX/lib', '-Wl,-z,max-page-size=16384']
+
+[properties]
+pkg_config_libdir = '$PKG_CONFIG_DIR'
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'android'
+cpu_family = '$CPU_FAMILY'
+cpu = '$CPU'
+endian = 'little'
+EOF
+
+fetch_and_extract() {
+  local name="$1"
+  local url="$2"
+  local archive="$SRC_DIR/$(basename "$url")"
+  local target_dir="$SRC_DIR/$name"
+  if [[ -d "$target_dir" ]]; then return; fi
+  if [[ ! -f "$archive" ]]; then
+    echo ">>> Downloading $name"
+    curl -fSL "$url" -o "$archive"
+  fi
+  mkdir -p "$target_dir"
+  tar -xf "$archive" -C "$target_dir" --strip-components=1
+}
+
+# 1. libffi 3.4.6
+if [[ ! -f "$PKG_CONFIG_DIR/libffi.pc" ]]; then
+  fetch_and_extract "libffi-3.4.6" "https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz"
+  rm -rf "$BUILD_DIR/libffi" && mkdir -p "$BUILD_DIR/libffi"
+  (
+    cd "$BUILD_DIR/libffi"
+    CFLAGS="$COMMON_CFLAGS" LDFLAGS="$COMMON_LDFLAGS" \
+      "$SRC_DIR/libffi-3.4.6/configure" --host="$TRIPLE" --prefix="$PREFIX" --enable-static --disable-shared --disable-docs
+    make -j"$JOBS" && make install
+  )
+fi
+
+# 2. pcre2 10.44
+if [[ ! -f "$PKG_CONFIG_DIR/libpcre2-8.pc" ]]; then
+  fetch_and_extract "pcre2-10.44" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz"
+  rm -rf "$BUILD_DIR/pcre2"
+  cmake -S "$SRC_DIR/pcre2-10.44" -B "$BUILD_DIR/pcre2" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI="$ABI" \
+    -DANDROID_PLATFORM="android-$API_LEVEL" \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_C_FLAGS="-fPIC -O2" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DPCRE2_BUILD_PCRE2_8=ON \
+    -DPCRE2_BUILD_PCRE2GREP=OFF \
+    -DPCRE2_BUILD_TESTS=OFF \
+    -DPCRE2_SUPPORT_JIT=OFF
+  cmake --build "$BUILD_DIR/pcre2" -j"$JOBS"
+  cmake --install "$BUILD_DIR/pcre2"
+fi
+
+# 3. glib 2.82.4 (static, no NLS/libmount/selinux)
+if [[ ! -f "$PKG_CONFIG_DIR/glib-2.0.pc" ]]; then
+  fetch_and_extract "glib-2.82.4" "https://download.gnome.org/sources/glib/2.82/glib-2.82.4.tar.xz"
+  rm -rf "$BUILD_DIR/glib"
+  meson setup "$BUILD_DIR/glib" "$SRC_DIR/glib-2.82.4" \
+    --cross-file="$CROSS_FILE" \
+    --prefix="$PREFIX" \
+    --libdir=lib \
+    --default-library=static \
+    --buildtype=release \
+    -Dnls=disabled \
+    -Dtests=false \
+    -Dinstalled_tests=false \
+    -Dintrospection=disabled \
+    -Dlibmount=disabled \
+    -Dselinux=disabled \
+    -Dxattr=false \
+    -Dlibelf=disabled \
+    -Dman-pages=disabled \
+    -Ddtrace=disabled \
+    -Dsystemtap=disabled \
+    -Dsysprof=disabled
+  ninja -C "$BUILD_DIR/glib" -j"$JOBS"
+  ninja -C "$BUILD_DIR/glib" install
+fi
+
+# Header-only menu-cache.h stub (Android does not use XDG menu-cache daemon)
 if [[ ! -f "$PREFIX/include/menu-cache.h" ]]; then
   cat > "$PREFIX/include/menu-cache.h" << 'EOF'
 #ifndef __MENU_CACHE_STUB_H__
@@ -70,24 +203,24 @@ static inline gboolean menu_cache_app_get_is_visible(MenuCacheApp* app, guint32 
 EOF
 fi
 
-# Cross-compile headless libfm (no GTK, no X11, no udisks, no exif)
+# 4. Headless libfm
 if [[ ! -f "$PREFIX/lib/libfm.a" ]]; then
   LIBFM_DIR="$SRC_DIR/libfm"
   if [[ ! -d "$LIBFM_DIR/.git" ]]; then
     echo ">>> Cloning lxde/libfm"
     git clone --depth 1 https://github.com/lxde/libfm.git "$LIBFM_DIR"
   fi
-
-  echo ">>> Configuring & building headless libfm for aarch64-linux-android${API_LEVEL}"
+  echo ">>> Configuring & building headless libfm for ${TRIPLE}${API_LEVEL}"
   (
     cd "$LIBFM_DIR"
-    # Avoid gtk-doc / po / docs failures during cross-compilation
+    export CFLAGS="$COMMON_CFLAGS"
+    export LDFLAGS="$COMMON_LDFLAGS"
     if [[ ! -f configure ]]; then
       NOCONFIGURE=1 ./autogen.sh
     fi
     if [[ ! -f Makefile ]]; then
       ./configure \
-        --host=aarch64-linux-android \
+        --host="$TRIPLE" \
         --prefix="$PREFIX" \
         --without-gtk \
         --disable-udisks \
@@ -102,13 +235,11 @@ if [[ ! -f "$PREFIX/lib/libfm.a" ]]; then
         ac_cv_func_malloc_0_nonnull=yes \
         ac_cv_func_realloc_0_nonnull=yes
     fi
-
-    # Generate BUILT_SOURCES first, then build and install src/ (skip modules/po/docs/data)
     make -C src base/fm-marshal.h base/fm-marshal.c
-    make -C src -j"$(nproc)" libfm-extra.la libfm.la
+    make -C src -j"$JOBS" libfm-extra.la libfm.la
     make -C src SUBDIRS=. install-exec install-data
     make install-pkgconfigDATA 2>/dev/null || true
-    cp -f libfm.pc libfm-extra.pc "$PREFIX/lib/pkgconfig/" 2>/dev/null || true
+    cp -f libfm.pc libfm-extra.pc "$PKG_CONFIG_DIR/" 2>/dev/null || true
   )
 fi
 

@@ -3,13 +3,25 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
-ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/30.0.16248370}"
+ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
+  if [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
+    ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+  else
+    ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+  fi
+fi
+
 API_LEVEL="${ANDROID_API_LEVEL:-36}"
 ABI="${ANDROID_ABI:-arm64-v8a}"
+TRIPLE="aarch64-linux-android"
 
 TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-CC="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang"
+CC="$TOOLCHAIN/bin/${TRIPLE}${API_LEVEL}-clang"
+if [[ ! -x "$CC" ]]; then
+  CC="$(ls "$TOOLCHAIN/bin/${TRIPLE}"*-clang 2>/dev/null | grep -E "${TRIPLE}[0-9]+-clang$" | sort -V | tail -n 1)"
+  API_LEVEL="$(basename "$CC" | sed -E "s/^${TRIPLE}([0-9]+)-clang$/\1/")"
+fi
 NM="$TOOLCHAIN/bin/llvm-nm"
 READELF="$TOOLCHAIN/bin/llvm-readelf"
 

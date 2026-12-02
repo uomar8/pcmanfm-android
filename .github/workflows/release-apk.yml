@@ -1,0 +1,73 @@
+name: Build & Attach Android APK to Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to attach APK to (e.g. v1)'
+        required: true
+        default: 'v1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install host cross-compile dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake libtool pkg-config intltool gettext \
+            libglib2.0-dev gtk-doc-tools meson ninja-build cmake zip
+
+      - name: Install Android SDK 36, Build-Tools & NDK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.0.13004108"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_DIR/ndk/28.0.13004108" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$SDK_DIR/build-tools/36.0.0" >> "$GITHUB_ENV"
+
+      - name: Cache arm64-v8a native dependencies
+        uses: actions/cache@v4
+        with:
+          path: android-libs/arm64-v8a
+          key: android-deps-arm64-v1-${{ hashFiles('scripts/android-deps.sh') }}
+
+      - name: Build arm64-v8a dependencies (libffi, pcre2, glib, headless libfm)
+        run: ./scripts/android-deps.sh
+
+      - name: Build & verify 16KB-aligned libpcmanfm_core.so
+        run: ./scripts/android-build.sh
+
+      - name: Package, 16KB-align, sign & verify APK
+        run: ./scripts/android-apk.sh
+
+      - name: Upload APK to GitHub Release Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          echo "Attaching pcmanfm-android-arm64.apk to release $TAG..."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/android/pcmanfm-android-arm64.apk --clobber
+          else
+            gh release create "$TAG" dist/android/pcmanfm-android-arm64.apk \
+              --target main \
+              --prerelease \
+              --title "PCManFM Android $TAG (Experimental Alpha)" \
+              --generate-notes
+          fi
