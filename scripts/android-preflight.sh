@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# Automated Android 16/17 (arm64-v8a, 16KB-aligned) Pre-Flight Verification Gate
+# Catches install, dlopen, JNI, 16KB-alignment, manifest, symbol, and stability bugs BEFORE opening the app.
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APK_PATH="${1:-$PROJECT_DIR/dist/android/pcmanfm-android-arm64.apk}"
+ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)}"
+if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
+  ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+
+TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+READELF="$TOOLCHAIN/bin/llvm-readelf"
+NM="$TOOLCHAIN/bin/llvm-nm"
+AAPT2="$BUILD_TOOLS/aapt2"
+ZIPALIGN="$BUILD_TOOLS/zipalign"
+APKSIGNER="$BUILD_TOOLS/apksigner"
+
+PASS=0
+WARN=0
+FAIL=0
+
+ok()   { echo "  [PASS] $*"; PASS=$((PASS + 1)); }
+warn() { echo "  [WARN] $*"; WARN=$((WARN + 1)); }
+fail() { echo "  [FAIL] $*"; FAIL=$((FAIL + 1)); }
+
+if [[ ! -f "$APK_PATH" ]]; then
+  echo "Error: APK not found at $APK_PATH" >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+unzip -q "$APK_PATH" -d "$TMP_DIR/apk"
+
+echo "================================================================"
+echo " Android 16/17 Pre-Flight Verification: $(basename "$APK_PATH")"
+echo "================================================================"
+
+# ----------------------------------------------------------------
+# 1. APK Size, Signature & 16KB Page Alignment
+# ----------------------------------------------------------------
+echo "1) APK Packaging, Signature & 16KB Alignment"
+
+APK_BYTES="$(stat -c%s "$APK_PATH")"
+APK_MB="$(awk "BEGIN {printf \"%.2f\", $APK_BYTES / 1048576}")"
+if (( APK_BYTES > 20971520 )); then
+  warn "APK size is ${APK_MB} MB (> 20 MB Antigravity download limit -> deliver via private GitHub repo or Release Assets)"
+else
+  ok "APK size is ${APK_MB} MB (within 20 MB limit)"
+fi
+
+if "$ZIPALIGN" -c -P 16 4 "$APK_PATH" >/dev/null 2>&1; then
+  ok "zipalign -c -P 16 4 passed (16KB page-aligned)"
+else
+  fail "zipalign -c -P 16 4 FAILED (will crash on 16KB Android 15/16/17 devices)"
+fi
+
+SIG_OUT="$("$APKSIGNER" verify --verbose "$APK_PATH" 2>&1 || true)"
+if echo "$SIG_OUT" | grep -q "Verifies"; then
+  ok "apksigner verify passed ($(echo "$SIG_OUT" | grep -E "Verified using.*true" | tr '\n' ' '))"
+else
+  fail "apksigner verify FAILED"
+fi
+
+# Check that all .so files inside APK are stored UNCOMPRESSED (-0)
+COMPRESSED_SOS="$(unzip -v "$APK_PATH" | awk '$8 ~ /\.so$/ && $2 != "Stored" {print $8 " (" $2 ")"}')"
+if [[ -z "$COMPRESSED_SOS" ]]; then
+  ok "All native .so libraries in APK are Stored uncompressed (direct 16KB mmap safe)"
+else
+  fail "Compressed .so detected in APK (breaks 16KB mmap): $COMPRESSED_SOS"
+fi
+
+# ----------------------------------------------------------------
+# 2. Native ELF, 16KB LOAD Alignment, DT_NEEDED, Textrels & Symbols
+# ----------------------------------------------------------------
+echo "2) Native ELF & Symbol Hygiene (arm64-v8a)"
+
+NDK_SYSTEM_LIBS="^(libc|libm|libdl|liblog|libz|libandroid|libvulkan|libGLESv1_CM|libGLESv2|libGLESv3|libEGL|libOpenSLES|libaaudio|libmediandk|libjnigraphics|libstdc\+\+|libcamera2ndk|libnativewindow|libsync)\.so$"
+
+SO_FILES=()
+while IFS= read -r f; do SO_FILES+=("$f"); done < <(find "$TMP_DIR/apk/lib/arm64-v8a" -name "*.so" 2>/dev/null || true)
+
+if (( ${#SO_FILES[@]} == 0 )); then
+  fail "No arm64-v8a .so libraries found inside APK!"
+fi
+
+BUNDLED_BASENAMES=""
+for so in "${SO_FILES[@]}"; do
+  BUNDLED_BASENAMES+="$(basename "$so")"$'\n'
+done
+
+for so in "${SO_FILES[@]}"; do
+  SONAME="$(basename "$so")"
+
+  # Check ELF architecture is AArch64
+  ELF_HDR="$("$READELF" -h "$so" 2>/dev/null || true)"
+  if echo "$ELF_HDR" | grep -q "AArch64"; then
+    ok "$SONAME: ELF architecture is AArch64"
+  else
+    fail "$SONAME: NOT AArch64!"
+  fi
+
+  # Check all LOAD segments have Align >= 0x4000
+  ELF_PROG="$("$READELF" -l "$so" 2>/dev/null || true)"
+  BAD_LOAD="$(echo "$ELF_PROG" | awk '/LOAD/ {align=$NF; if (strtonum(align) < 16384) print $0}')"
+  if [[ -z "$BAD_LOAD" ]]; then
+    ok "$SONAME: all ELF LOAD segments aligned >= 16KB (0x4000)"
+  else
+    fail "$SONAME: ELF LOAD segment < 16KB alignment: $BAD_LOAD"
+  fi
+
+  # Check zero DT_TEXTREL
+  ELF_DYN="$("$READELF" -d "$so" 2>/dev/null || true)"
+  if echo "$ELF_DYN" | grep -q "TEXTREL"; then
+    fail "$SONAME: contains forbidden DT_TEXTREL (Android dlopen will reject)"
+  else
+    ok "$SONAME: zero DT_TEXTREL"
+  fi
+
+  # Check DT_NEEDED dependencies are all Android NDK system libs or bundled in APK
+  MISSING_DEPS=""
+  while IFS= read -r dep; do
+    [[ -z "$dep" ]] && continue
+    if ! echo "$dep" | grep -Eq "$NDK_SYSTEM_LIBS" && ! echo "$BUNDLED_BASENAMES" | grep -Fxq "$dep"; then
+      MISSING_DEPS+="$dep "
+    fi
+  done < <(echo "$ELF_DYN" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p')
+  if [[ -z "$MISSING_DEPS" ]]; then
+    ok "$SONAME: all DT_NEEDED dependencies satisfied by NDK or bundled in APK"
+  else
+    fail "$SONAME: missing DT_NEEDED libraries (will crash with UnsatisfiedLinkError): $MISSING_DEPS"
+  fi
+
+  # Check zero desktop / glibc undefined symbols
+  UNDEF="$("$NM" -D -u "$so" 2>/dev/null || true)"
+  BAD_SYMS="$(echo "$UNDEF" | grep -E "(^| )(XOpenDisplay|xcb_|gtk_|gdk_|wl_display|menu_cache_|dbus_|__glibc|GLIBC_|__isoc99_)" || true)"
+  if [[ -z "$BAD_SYMS" ]]; then
+    ok "$SONAME: zero desktop/X11/GTK/glibc undefined symbols"
+  else
+    fail "$SONAME: forbidden undefined symbols: $(echo "$BAD_SYMS" | tr '\n' ' ')"
+  fi
+
+  # Warn on longjmp/siglongjmp (Android 16 ARM64 PAC AUTIASP hazard for JITs)
+  if echo "$UNDEF" | grep -Eq "(^| )(sig)?longjmp(@|$| )"; then
+    warn "$SONAME: references longjmp/siglongjmp (verify ARM64 PAC compatibility if used across JIT stacks)"
+  fi
+done
+
+# ----------------------------------------------------------------
+# 3. JNI Export Cross-Check (Java native methods vs .so exports)
+# ----------------------------------------------------------------
+echo "3) JNI Method-to-Symbol Cross-Check"
+
+if [[ -d "$PROJECT_DIR/android/src" ]]; then
+  ALL_EXPORTS_FILE="$TMP_DIR/exports.txt"
+  : > "$ALL_EXPORTS_FILE"
+  for so in "${SO_FILES[@]}"; do
+    "$NM" -D --defined-only "$so" 2>/dev/null | awk '{print $NF}' >> "$ALL_EXPORTS_FILE" || true
+  done
+
+  MISSING_JNI=""
+  CHECKED_JNI=0
+  while IFS= read -r java_file; do
+    PKG="$(sed -n 's/^package[[:space:]]\+\([a-zA-Z0-9_.]\+\);.*/\1/p' "$java_file" | head -n 1)"
+    CLS="$(basename "$java_file" .java)"
+    PKG_JNI="${PKG//./_}"
+    while IFS= read -r mname; do
+      [[ -z "$mname" ]] && continue
+      CHECKED_JNI=$((CHECKED_JNI + 1))
+      EXPECTED="Java_${PKG_JNI}_${CLS}_${mname}"
+      if ! grep -Fxq "$EXPECTED" "$ALL_EXPORTS_FILE"; then
+        MISSING_JNI+="$EXPECTED "
+      fi
+    done < <(grep -E "native[[:space:]]+" "$java_file" | sed -E 's/.*[[:space:]]+([a-zA-Z0-9_]+)[[:space:]]*\(.*/\1/')
+  done < <(find "$PROJECT_DIR/android/src" -name "*.java")
+
+  if [[ -z "$MISSING_JNI" ]]; then
+    ok "All $CHECKED_JNI Java native methods match exported JNI symbols in .so"
+  else
+    fail "Missing JNI exports (will crash with UnsatisfiedLinkError): $MISSING_JNI"
+  fi
+fi
+
+# ----------------------------------------------------------------
+# 4. AndroidManifest & DEX Component Verification
+# ----------------------------------------------------------------
+echo "4) AndroidManifest & DEX Integrity"
+
+BADGING="$("$AAPT2" dump badging "$APK_PATH" 2>&1 || true)"
+PKG_NAME="$(echo "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+SDK_MIN="$(echo "$BADGING" | sed -n "s/^\(minSdkVersion\|sdkVersion\):'\([^']*\)'.*/\2/p" | head -n 1)"
+SDK_TGT="$(echo "$BADGING" | sed -n "s/^targetSdkVersion:'\([^']*\)'.*/\1/p")"
+VER_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+VER_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+
+if [[ -n "$PKG_NAME" && -n "$VER_CODE" && -n "$VER_NAME" ]]; then
+  ok "Package=$PKG_NAME versionCode=$VER_CODE versionName=$VER_NAME (minSdk=$SDK_MIN targetSdk=$SDK_TGT)"
+else
+  fail "Failed to parse package metadata from APK badging"
+fi
+
+if echo "$BADGING" | grep -q "launchable-activity:"; then
+  ok "Launchable MAIN/LAUNCHER activity declared"
+else
+  fail "No launchable-activity found in AndroidManifest.xml"
+fi
+
+XMLTREE="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK_PATH" 2>&1 || true)"
+if echo "$XMLTREE" | grep -q "android:exported.*=true"; then
+  ok "android:exported=\"true\" present for Android 12+ compliance"
+else
+  fail "Missing android:exported=\"true\" on launcher activity"
+fi
+
+if echo "$XMLTREE" | grep -q "android:process="; then
+  warn "Multi-process android:process detected (ensure launcher calls finish() to avoid LMK LOW_MEMORY kills)"
+else
+  ok "Single-process model (low memory footprint, no dual-HWUI LMK pressure)"
+fi
+
+if [[ -f "$TMP_DIR/apk/classes.dex" ]]; then
+  ok "classes.dex present ($(stat -c%s "$TMP_DIR/apk/classes.dex") bytes)"
+else
+  fail "classes.dex missing from APK!"
+fi
+
+# ----------------------------------------------------------------
+# 5. Observability & Stability Audit (Source Checks)
+# ----------------------------------------------------------------
+echo "5) Observability & Stability Audit"
+
+if grep -rq "sigaction" "$PROJECT_DIR/android/jni/" 2>/dev/null && grep -rq "dladdr" "$PROJECT_DIR/android/jni/" 2>/dev/null; then
+  ok "Native ARM64 signal crash handler (sigaction + dladdr) present"
+else
+  warn "Native signal crash handler not detected in android/jni/"
+fi
+
+if grep -rq "ApplicationExitInfo" "$PROJECT_DIR/android/src/" 2>/dev/null; then
+  ok "Java ApplicationExitInfo diagnostics present"
+else
+  warn "ApplicationExitInfo diagnostics not detected in android/src/"
+fi
+
+if grep -rq "onPause" "$PROJECT_DIR/android/src/" 2>/dev/null; then
+  ok "Immediate state/config persistence in onPause() detected"
+else
+  warn "No onPause() persistence hook detected"
+fi
+
+if grep -rq "setOnApplyWindowInsetsListener" "$PROJECT_DIR/android/src/" 2>/dev/null; then
+  ok "Android 16/17 edge-to-edge WindowInsets listener present"
+else
+  warn "No WindowInsets listener detected (UI may overlap status/navigation bars on Android 16/17)"
+fi
+
+echo "================================================================"
+echo " Pre-Flight Result: PASS=$PASS  WARN=$WARN  FAIL=$FAIL"
+echo "================================================================"
+if (( FAIL > 0 )); then
+  exit 1
+fi

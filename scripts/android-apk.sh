@@ -41,6 +41,7 @@ mkdir -p "$WORK_DIR/res_compiled" "$WORK_DIR/gen" "$WORK_DIR/classes" "$WORK_DIR
 "$AAPT2" link \
   -I "$PLATFORM_JAR" \
   --manifest "$PROJECT_DIR/android/AndroidManifest.xml" \
+  --replace-version \
   --version-code "$VERSION_CODE" \
   --version-name "$VERSION_NAME" \
   --java "$WORK_DIR/gen" \
@@ -95,11 +96,12 @@ OUT_APK="$DIST_DIR/pcmanfm-android-arm64.apk"
   --out "$OUT_APK" \
   "$WORK_DIR/aligned.apk"
 
-echo ">>> Verifying 16KB APK alignment..."
-"$ZIPALIGN" -c -P 16 4 "$OUT_APK"
-
-echo ">>> Verifying APK signature..."
-"$APKSIGNER" verify --verbose "$OUT_APK" | grep -E "Verifies|Verified using"
+if [[ -x "$PROJECT_DIR/scripts/android-preflight.sh" ]]; then
+  "$PROJECT_DIR/scripts/android-preflight.sh" "$OUT_APK"
+else
+  "$ZIPALIGN" -c -P 16 4 "$OUT_APK"
+  "$APKSIGNER" verify --verbose "$OUT_APK" | grep -E "Verifies|Verified using"
+fi
 
 echo ">>> PCManFM Android APK ready:"
 ls -lh "$OUT_APK"
